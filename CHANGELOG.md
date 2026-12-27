@@ -23,6 +23,10 @@ All notable changes to OBS Studio Bridge are documented here.
 - Added Virtual Camera status to the general OBS readiness snapshot.
 - Expanded the local companion's remote allowlist only for the three fixed Virtual Camera tools; arbitrary OBS calls and toggle requests remain blocked.
 - Added unit and security-boundary tests for idempotency, postcondition verification, confirmation, and allowlisting.
+- Replaced dropped relay connections with clear answers: refused computers get a 401 and database outages get a 503, and outages now appear in the relay log.
+- Added **Get a new code** to the setup page, so an expired pairing code can be replaced without reinstalling.
+- Slowed reconnect attempts during outages and while an expired code waits for the creator, and kept a linked computer's credentials through an outage.
+- Retried first-time registration when the relay is unavailable instead of stopping until the next restart.
 
 ## 1.0.0 - 2026-08-04
 

@@ -396,7 +396,7 @@ Phase 2 remote actions will remain allowlisted. Features that can interrupt or p
 ## If setup needs attention
 
 - In OBS, open **Docks → OBS Creator Assistant**.
-- Select **Open Setup** to view connection status and the pairing code.
+- Select **Open Setup** to view connection status and the pairing code. Codes last 10 minutes; select **Get a new code** if yours has expired.
 - If OBS reports that the assistant is offline, select **Start Assistant**, wait a few seconds, and select **Refresh**.
 - Installer logs are saved by Windows Setup and can be attached to a GitHub support issue if installation fails.
 

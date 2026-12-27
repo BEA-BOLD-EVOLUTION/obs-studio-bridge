@@ -37,3 +37,11 @@ test("unresolved production sessions lock both creator-owned computers", async (
   assert.match(sql, /compositor_device_lock/i);
   assert.match(sql, /background_device_id <> compositor_device_id/i);
 });
+
+test("a computer cannot open the relay connection until it is linked to an account", async () => {
+  const sql = await readFile(new URL("../schema.sql", import.meta.url), "utf8");
+  const body = /function public\.authenticate_obs_device\([\s\S]*?\$\$([\s\S]*?)\$\$/.exec(sql)?.[1] ?? "";
+  assert.match(body, /owner_user_id is not null/);
+  assert.match(body, /paired_at is not null/);
+  assert.match(body, /revoked_at is null/);
+});
