@@ -398,6 +398,11 @@ async function dispatchCommand(accessToken, deviceId, command) {
   return { device, response };
 }
 
+// Public challenge issued by OpenAI Plugin Platform; not a credential.
+app.get("/.well-known/openai-apps-challenge", (_req, res) => {
+  res.type("text/plain").send("O76ylJ4WFOq6xVfpyuzGj-YZouroEX7Wt_Zp-sJb8Yc");
+});
+
 app.get("/.well-known/oauth-protected-resource", (_req, res) => {
   res.json({
     resource: `${publicBaseUrl}/mcp`,
