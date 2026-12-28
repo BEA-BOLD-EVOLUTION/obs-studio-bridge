@@ -8,6 +8,14 @@ import WebSocket from "ws";
 import { isRemoteToolAllowed } from "./remote-tools.js";
 import { applyCreatorSetup } from "./clipper-server.js";
 import { readCreatorSetup, writeCreatorSetup } from "./setup-config.js";
+import {
+  canRequestNewCode,
+  outcomeForStatus,
+  pairingCodeIsLive,
+  relayLinkState,
+  relayRetryDelay,
+  type RelayOutcome
+} from "./relay-retry.js";
 
 const relayBaseUrl = (process.env.RELAY_URL?.trim() || "https://relay-production-bbb4.up.railway.app").replace(/\/$/, "");
 const bridgePort = Number.parseInt(process.env.BRIDGE_PORT || "8787", 10) || 8787;
@@ -27,6 +35,8 @@ type DeviceState = {
 let currentState: DeviceState | null = null;
 let socket: WebSocket | null = null;
 let relayPaired = false;
+let lastOutcome: RelayOutcome | null = null;
+let wakeConnectLoop: (() => void) | null = null;
 let stopped = false;
 let onboardingServer: http.Server | null = null;
 
@@ -59,13 +69,14 @@ async function registerDevice(): Promise<DeviceState> {
 }
 
 async function ensureDeviceState(): Promise<DeviceState> {
+  if (currentState) return currentState;
   const saved = await readDeviceState();
   if (saved?.deviceId && saved?.deviceSecret) {
     currentState = saved;
     return saved;
   }
-  currentState = await registerDevice();
-  return currentState;
+  await registerDeviceAsCurrent();
+  return currentState!;
 }
 
 async function callLocalTool(tool: string, args: Record<string, unknown>): Promise<unknown> {
@@ -109,7 +120,8 @@ function selected(name){return document.querySelector('input[name="'+name+'"]:ch
 function optionVisibility(){const mode=selected('mode');viewerOptions.classList.toggle('hidden',mode==='program');programOptions.classList.toggle('hidden',mode==='viewer')}
 document.querySelectorAll('input[name="mode"]').forEach(x=>x.addEventListener('change',optionVisibility));
 async function refresh(){try{status=await fetch('/api/setup/status').then(r=>r.json());obsCheck.textContent=status.obsConnected?'Connected':'Open OBS to connect';obsCheck.className=status.obsConnected?'ok':'wait';if(!hydrated){const s=status.setup;document.querySelector('input[name="mode"][value="'+s.clipMode+'"]').checked=true;const p=document.querySelector('input[name="programCapture"][value="'+(s.programCaptureMethod||'obs_program')+'"]');if(p)p.checked=true;if(s.viewerCaptureMethod){const c=document.querySelector('input[name="capture"][value="'+s.viewerCaptureMethod+'"]');if(c)c.checked=true}optionVisibility();hydrated=true}renderConnect()}catch(e){fatal.textContent='Creator Assistant is still starting. Please try again.'}}
-function renderConnect(){if(!status)return;if(status.paired){connectArea.innerHTML='<div class="check"><span>This OBS computer</span><b class="ok">Connected</b></div><p>In ChatGPT, start a new chat, type <strong>@</strong>, select <strong>OBS Creator Assistant</strong>, and ask it to check this computer.</p>';return}const expired=status.expiresAt&&Date.parse(status.expiresAt)<=Date.now();if(expired){connectArea.innerHTML='<p class="error">This pairing code expired. Restart Creator Assistant to request a new code.</p>';return}const code=status.pairingCode||'------';connectArea.innerHTML=(status.connectUrl?'<a class="button primary" target="_blank" rel="noopener noreferrer" href="'+status.connectUrl+'">Approve and connect ChatGPT</a>':'<p>Open ChatGPT settings, install OBS Creator Assistant, then start a new chat and select it with <strong>@</strong>.</p>')+'<div class="code">'+code+'</div><p>Give this one-time code to OBS Creator Assistant in ChatGPT.</p>'}
+function renderConnect(){if(!status)return;if(status.paired){connectArea.innerHTML='<div class="check"><span>This OBS computer</span><b class="ok">Connected</b></div><p>In ChatGPT, start a new chat, type <strong>@</strong>, select <strong>OBS Creator Assistant</strong>, and ask it to check this computer.</p>';return}if(status.linkState==='unreachable'){connectArea.innerHTML='<p class="error">The Creator Assistant service can’t be reached right now. This computer keeps trying, and local clipping still works.</p>';return}if(status.linkState==='expired'){connectArea.innerHTML='<p class="error">This pairing code expired.</p><button class="button primary" onclick="newCode(this)">Get a new code</button>';return}const code=status.pairingCode||'------';connectArea.innerHTML=(status.connectUrl?'<a class="button primary" target="_blank" rel="noopener noreferrer" href="'+status.connectUrl+'">Approve and connect ChatGPT</a>':'<p>Open ChatGPT settings, install OBS Creator Assistant, then start a new chat and select it with <strong>@</strong>.</p>')+'<div class="code">'+code+'</div><p>Give this one-time code to OBS Creator Assistant in ChatGPT.</p>'}
+async function newCode(button){button.disabled=true;fatal.textContent='';try{const response=await fetch('/api/setup/new-code',{method:'POST',headers:{'x-obs-creator-assistant':'1'}});if(!response.ok)throw new Error((await response.json()).error)}catch(e){fatal.textContent=e.message}await refresh()}
 back.onclick=()=>{if(step>0){step--;show()}};next.onclick=async()=>{choiceError.classList.add('hidden');const mode=selected('mode');if(step===1&&mode!=='program'&&!selected('capture')){choiceError.textContent='Choose how the phone view will appear.';choiceError.classList.remove('hidden');return}if(step===1&&mode!=='viewer'&&!selected('programCapture')){choiceError.textContent='Choose how the desktop production view is created.';choiceError.classList.remove('hidden');return}if(step===2){next.disabled=true;try{const response=await fetch('/api/setup',{method:'POST',headers:{'content-type':'application/json','x-obs-creator-assistant':'1'},body:JSON.stringify({clipMode:mode,programCaptureMethod:selected('programCapture')||'obs_program',viewerCaptureMethod:selected('capture')||null,viewerObsUrl:'ws://127.0.0.1:4456',viewerSourceName:''})});if(!response.ok)throw new Error((await response.json()).error);step=3;readyText.textContent=mode==='both'?'Desktop View and Phone View preferences are saved.':(mode==='viewer'?'Phone View preferences are saved.':'Desktop View preferences are saved.');show()}catch(e){fatal.textContent=e.message;next.disabled=false}return}step++;show()};show();refresh();setInterval(()=>{if(step!==3)refresh()},4000);
 </script></body></html>`;
 }
@@ -150,7 +162,7 @@ function startOnboardingServer(): void {
       }));
       return;
     }
-    if (req.method === "POST" && req.url === "/api/setup") {
+    if (req.method === "POST" && (req.url === "/api/setup" || req.url === "/api/setup/new-code")) {
       res.setHeader("content-type", "application/json; charset=utf-8");
       if (req.headers["x-obs-creator-assistant"] !== "1") {
         res.statusCode = 403;
@@ -158,6 +170,11 @@ function startOnboardingServer(): void {
         return;
       }
       try {
+        if (req.url === "/api/setup/new-code") {
+          await requestNewPairingCode();
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
         const config = writeCreatorSetup(await readRequestBody(req));
         await applyCreatorSetup(config);
         res.end(JSON.stringify({ ok: true, setup: config }));
@@ -175,31 +192,90 @@ function startOnboardingServer(): void {
   });
 }
 
-async function connectLoop(): Promise<void> {
-  const state = await ensureDeviceState();
-  while (!stopped) {
-    await new Promise<void>((resolve) => {
-      socket = new WebSocket(websocketUrl(state), { maxPayload: 1024 * 1024 });
-      socket.on("open", () => console.log("OBS Creator Assistant connected to hosted relay."));
-      socket.on("message", async raw => {
-        let message: any;
-        try { message = JSON.parse(String(raw)); } catch { return; }
-        if (message?.type === "connected") {
-          relayPaired = message.paired === true;
-          return;
-        }
-        if (message?.type !== "command" || !message.requestId || !message.command?.tool) return;
-        try {
-          const toolResult = await callLocalTool(String(message.command.tool), (message.command.arguments ?? {}) as Record<string, unknown>);
-          socket?.send(JSON.stringify({ type: "result", requestId: message.requestId, ok: true, result: toolResult }));
-        } catch (error) {
-          socket?.send(JSON.stringify({ type: "result", requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) }));
-        }
-      });
-      socket.on("close", () => { relayPaired = false; resolve(); });
-      socket.on("error", () => { relayPaired = false; resolve(); });
+async function requestNewPairingCode(): Promise<void> {
+  if (!canRequestNewCode(currentLinkState())) {
+    throw new Error("A new code isn’t needed right now.");
+  }
+  await registerDeviceAsCurrent();
+  wakeConnectLoop?.();
+}
+
+async function registerDeviceAsCurrent(): Promise<void> {
+  currentState = await registerDevice();
+  lastOutcome = null;
+}
+
+function currentLinkState() {
+  return relayLinkState({
+    connected: relayPaired && socket?.readyState === WebSocket.OPEN,
+    outcome: lastOutcome,
+    registered: currentState !== null,
+    codeLive: pairingCodeIsLive(currentState?.expiresAt)
+  });
+}
+
+function openRelayConnection(state: DeviceState): Promise<RelayOutcome> {
+  return new Promise(resolve => {
+    let opened = false;
+    let rejectedStatus: number | null = null;
+    const connection = new WebSocket(websocketUrl(state), { maxPayload: 1024 * 1024, handshakeTimeout: 20_000 });
+    socket = connection;
+    const finish = () => {
+      relayPaired = false;
+      resolve(opened ? "connected" : outcomeForStatus(rejectedStatus));
+    };
+    connection.on("open", () => {
+      opened = true;
+      console.log("OBS Creator Assistant connected to hosted relay.");
     });
-    if (!stopped) await new Promise(resolve => setTimeout(resolve, 3000));
+    connection.on("unexpected-response", (_request, response) => {
+      rejectedStatus = response.statusCode ?? null;
+      response.resume();
+      connection.terminate();
+    });
+    connection.on("message", async raw => {
+      let message: any;
+      try { message = JSON.parse(String(raw)); } catch { return; }
+      if (message?.type === "connected") {
+        relayPaired = message.paired === true;
+        return;
+      }
+      if (message?.type !== "command" || !message.requestId || !message.command?.tool) return;
+      try {
+        const toolResult = await callLocalTool(String(message.command.tool), (message.command.arguments ?? {}) as Record<string, unknown>);
+        connection.send(JSON.stringify({ type: "result", requestId: message.requestId, ok: true, result: toolResult }));
+      } catch (error) {
+        connection.send(JSON.stringify({ type: "result", requestId: message.requestId, ok: false, error: error instanceof Error ? error.message : String(error) }));
+      }
+    });
+    connection.on("close", finish);
+    connection.on("error", finish);
+  });
+}
+
+async function connectLoop(): Promise<void> {
+  let failures = 0;
+  while (!stopped) {
+    const attempted = currentState;
+    let outcome: RelayOutcome;
+    try {
+      outcome = await openRelayConnection(await ensureDeviceState());
+    } catch (error) {
+      // First registration needs the relay too, so an outage must not end the loop.
+      console.error("Hosted relay registration failed:", error instanceof Error ? error.message : String(error));
+      outcome = "unavailable";
+    }
+    if (stopped) return;
+    // A new code requested during the attempt makes its result out of date.
+    if (attempted !== null && attempted !== currentState) continue;
+    lastOutcome = outcome;
+    failures = outcome === "unavailable" ? failures + 1 : 0;
+    const delay = relayRetryDelay({ outcome, failures, codeLive: pairingCodeIsLive(currentState?.expiresAt) });
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, delay);
+      wakeConnectLoop = () => { clearTimeout(timer); resolve(); };
+    });
+    wakeConnectLoop = null;
   }
 }
 
@@ -213,6 +289,7 @@ export function startRelayClient(): void {
 
 export function stopRelayClient(): void {
   stopped = true;
+  wakeConnectLoop?.();
   socket?.close();
   socket = null;
   onboardingServer?.close();
@@ -226,6 +303,7 @@ export function getRelayPairingState() {
     expiresAt: currentState?.expiresAt ?? null,
     relayConnected: socket?.readyState === WebSocket.OPEN,
     paired: relayPaired,
+    linkState: currentLinkState(),
     relayUrl: relayBaseUrl
   };
 }

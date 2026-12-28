@@ -132,7 +132,8 @@ revoke all on function public.claim_obs_device_by_code(text) from public;
 grant execute on function public.claim_obs_device_by_code(text) to authenticated;
 
 -- The local companion must be able to prove possession of a device secret before
--- opening its outbound relay socket. This function reveals only a boolean and
+-- opening its outbound relay socket, and must be linked to an account first
+-- (live since the pending_devices_cannot_connect migration). This function reveals only a boolean and
 -- bypasses RLS solely for that narrow credential check.
 create or replace function public.authenticate_obs_device(
   p_device_id uuid,
@@ -149,6 +150,8 @@ as $$
     from public.obs_devices d
     where d.id = p_device_id
       and d.secret_hash = p_secret_hash
+      and d.owner_user_id is not null
+      and d.paired_at is not null
       and d.revoked_at is null
   );
 $$;

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import express from "express";
 import { WebSocketServer } from "ws";
 import { createClient } from "@supabase/supabase-js";
+import { createUpgradeHandler } from "./device-connect.js";
 import { handleMcpRequest } from "./mcp.js";
 import {
   evaluateInspection,
@@ -503,31 +504,19 @@ const httpServer = app.listen(port, "0.0.0.0", () => {
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
-httpServer.on("upgrade", async (req, socket, head) => {
-  try {
-    const url = new URL(req.url, "http://localhost");
-    if (url.pathname !== "/v1/device-connect") return socket.destroy();
-
-    const deviceId = url.searchParams.get("deviceId") || "";
-    const secret = url.searchParams.get("secret") || "";
-    if (!deviceId || !secret) return socket.destroy();
-
-    const secretHash = sha256(secret);
-    const { data: authenticated, error } = await supabase.rpc("authenticate_obs_device", {
-      p_device_id: deviceId,
-      p_secret_hash: secretHash
-    });
-    if (error || authenticated !== true) return socket.destroy();
-
+httpServer.on("upgrade", createUpgradeHandler({
+  authenticate: (deviceId, secret) => supabase.rpc("authenticate_obs_device", {
+    p_device_id: deviceId,
+    p_secret_hash: sha256(secret)
+  }),
+  accept: (req, socket, head, { deviceId, secret }) => {
     wss.handleUpgrade(req, socket, head, ws => {
       ws.deviceId = deviceId;
-      ws.secretHash = secretHash;
+      ws.secretHash = sha256(secret);
       wss.emit("connection", ws);
     });
-  } catch {
-    socket.destroy();
   }
-});
+}));
 
 wss.on("connection", async ws => {
   const deviceId = ws.deviceId;
